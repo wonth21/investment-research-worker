@@ -1,0 +1,27 @@
+# Optional FREE preview. This is not an always-on production worker.
+# No persistent disk and permanently no paid AI; no self-ping or keepalive.
+previews:
+  generation: "off"
+services:
+  - type: web
+    name: investment-research-free-trial
+    runtime: node
+    region: singapore
+    plan: free
+    numInstances: 1
+    autoDeployTrigger: "off"
+    rootDir: worker/resident
+    buildCommand: node --test tests/*.test.mjs
+    startCommand: node free-trial.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: ">=22.13.0 <23"
+      - key: NODE_ENV
+        value: production
+      - key: SITE_URL
+        value: https://investment-research-lab-chanhee.foggyolive2048.chatgpt.site
+      - key: SITE_SERVICE_BEARER
+        sync: false
+      - key: WORKER_IDLE_SECONDS
+        value: "60"

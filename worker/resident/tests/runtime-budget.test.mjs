@@ -52,7 +52,7 @@ test('a transient plan lookup is attempted once and free collection uses 15 minu
  const raw=fakeSite({onRequest:path=>{if(path.endsWith('execution-plan')){plans++;throw new Error('SITE_READ_TRANSIENT');}return path.endsWith('cloud-pump')?{productiveSteps:1}:{};},onControl:name=>name==='claim'?{...claim('first-run-id'),aiPolicy:{enabled:false}}:{checkpointed:true}});
  const worker=new ResidentWorker(config,{site:raw,ledger,log:()=>{}});
  const result=await worker.cycle();assert.equal(result.status,'ready');assert.equal(plans,1);
- assert.equal(worker.budget.seconds,900);assert.equal(worker.budget.maxCalls,60);assert.equal(worker.budget.calls,7);
+ assert.equal(worker.budget.seconds,900);assert.equal(worker.budget.maxCalls,60);assert.equal(worker.budget.calls,8);
  assert.equal(raw.requests.find(r=>r.path.endsWith('cloud-pump')).body.maxSteps,12);
  ledger.close();
 });
@@ -62,7 +62,7 @@ test('a persisted checkpoint and new claim occur before four minutes without res
  const raw=fakeSite({onRequest:path=>{if(path.endsWith('execution-plan'))return {recommendedBudgetSeconds:1800,maxCalls:120};if(path.endsWith('cloud-pump')){now=185000;return {productiveSteps:1};}return {};},onControl:name=>name==='claim'?{...claim('run-id-'+(++claims)),aiPolicy:{enabled:false}}:{checkpointed:true}});
  const worker=new ResidentWorker(config,{site:raw,ledger,clock:()=>now,log:()=>{}});
  assert.equal((await worker.cycle()).status,'ready');
- assert.equal(claims,2);assert.equal(worker.budget.startedAt,0);assert.equal(worker.budget.calls,9);assert.equal(worker.budget.remainingMs,1615000);
+ assert.equal(claims,2);assert.equal(worker.budget.startedAt,0);assert.equal(worker.budget.calls,10);assert.equal(worker.budget.remainingMs,1615000);
  assert.deepEqual(raw.controls.filter(c=>c.name==='complete').map(c=>c.body.runId),['run-id-1','run-id-2']);
  ledger.close();
 });

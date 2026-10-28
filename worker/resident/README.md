@@ -45,9 +45,31 @@ reconciliation of a Site write.
 `--check` validates runtime configuration without making network requests.
 `--once` processes one claimed unit and exits. No flag starts the persistent loop.
 The root server's stored delegation, pause state, lease and AI cost policy govern
-every cycle. Without explicit AI permission or a runtime OpenAI key, only allowed
-free collection can run. No claim is made that background Responses keep the
+every cycle. Without explicit AI permission or a runtime OpenAI key, allowed
+free collection and deterministic report/price/audit/event steps can run. These
+steps do not interpret new original sources or fabricate AI analysis. Every step
+uses the latest advertised server capability and the current claim allowlist;
+exact report/task/cursor acknowledgements require independent saved readback.
+No claim is made that background Responses keep the
 worker itself alive: Docker/systemd owns process restart and persistent storage.
+
+`node worker/resident/start-local.mjs` prompts for credentials without echo and
+starts the same continuous worker with a durable local ledger. Windows users can
+double-click `worker-deploy/Start-Worker.cmd`. Neither requires PowerShell policy
+changes. The computer and terminal must remain running; Site/browser tabs can close.
+
+`node worker/resident/free-trial.mjs` is a separate Render Free preview. It loops
+while the platform keeps the process awake, but Render Free may sleep and cannot
+guarantee 24-hour operation. It ignores any OpenAI key, forbids paid controls and
+analyst writes, and uses only transient progress metadata with no paid-request
+ledger. No self-ping or keepalive is provided. Its public status has no private
+research or Site credentials; health requests never launch research work.
+
+Pause is checked by every server-side write guard. Resident policy is also
+refreshed by heartbeat (at most 45 seconds between operations) and each new claim;
+an in-flight request is not retracted. Startup and final continuation reads,
+checkpoint/reclaim calls, deterministic stages, external AI/original requests
+and independent readbacks share the same per-cycle clock and call counter.
 
 The health endpoint reports process state only. A healthy process is not proof
 of collected evidence, a completed report, or independently validated predictive

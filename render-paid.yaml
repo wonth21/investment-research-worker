@@ -12,7 +12,7 @@ services:
     numInstances: 1
     autoDeployTrigger: "off"
     rootDir: worker/resident
-    buildCommand: node --version
+    buildCommand: node --test tests/*.test.mjs
     startCommand: node main.mjs
     disk:
       name: resident-request-state
