@@ -1,0 +1,39 @@
+# Render reads this file from a GitHub, GitLab, or Bitbucket repository.
+# This file contains configuration only; creating the service incurs Render charges.
+previews:
+  generation: "off"
+
+services:
+  - type: worker
+    name: investment-research-resident
+    runtime: node
+    region: singapore
+    plan: 0.5c-512mb
+    numInstances: 1
+    autoDeployTrigger: "off"
+    rootDir: worker/resident
+    buildCommand: node --version
+    startCommand: node main.mjs
+    disk:
+      name: resident-request-state
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: ">=22.13.0 <23"
+      - key: NODE_ENV
+        value: production
+      - key: SITE_URL
+        value: https://investment-research-lab-chanhee.foggyolive2048.chatgpt.site
+      - key: SITE_SERVICE_BEARER
+        sync: false
+      - key: WORKER_STATE_PATH
+        value: /var/data/resident.sqlite
+      - key: WORKER_HEALTH_HOST
+        value: 127.0.0.1
+      - key: WORKER_HEALTH_PORT
+        value: "8788"
+      - key: WORKER_IDLE_SECONDS
+        value: "60"
+      - key: WORKER_POLL_SECONDS
+        value: "3"
