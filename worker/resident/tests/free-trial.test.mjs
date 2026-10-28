@@ -138,3 +138,24 @@ test('a handled Site access failure is reported as needs-review without publishi
     assert.ok(!body.includes('SITE_ACCESS_REQUIRED'));
   } finally { await runtime.stop(); }
 });
+
+test('missing connection stays dormant without creating a client, worker or ledger', async () => {
+  for (const partial of [{}, {SITE_URL: env.SITE_URL}, {SITE_SERVICE_BEARER: env.SITE_SERVICE_BEARER}]) {
+    let factories = 0;
+    const runtime = await startFreeTrial({env: {...partial, OPENAI_API_KEY: env.OPENAI_API_KEY}, port: 0,
+      clientFactory() { factories++; throw new Error('must not construct a client'); },
+      workerFactory() { factories++; throw new Error('must not construct a worker'); },
+      log() { throw new Error('must not start a cycle'); }});
+    try {
+      await runtime.completion;
+      const base = `http://127.0.0.1:${runtime.address.port}`;
+      for (const path of ['/', '/health']) {
+        const response = await fetch(base + path), body = await response.text();
+        assert.equal(response.status, 200);
+        assert.equal(JSON.parse(body).phase, 'awaiting-connection');
+        for (const secret of [env.SITE_URL, env.SITE_SERVICE_BEARER, env.OPENAI_API_KEY]) assert.ok(!body.includes(secret));
+      }
+      assert.equal(factories, 0);
+    } finally { await runtime.stop(); }
+  }
+});

@@ -22,3 +22,7 @@ node --test worker/resident/tests/*.test.mjs
 Node.js >=22.13.0 <23, npm 의존성 없음. 실행 명령은 `node worker/resident/free-trial.mjs`입니다.
 
 유료 상주 구성은 `render-paid.yaml`에 별도로 보관하며 별도 비용 승인 없이 배포하지 않습니다. 기존 설명서의 유료 워커/디스크 설명은 해당 파일에만 적용됩니다.
+
+## 연결 승인 대기
+
+SITE_URL 또는 SITE_SERVICE_BEARER가 없으면 서버는 awaiting-connection 상태만 제공하고 Site에 접근하지 않습니다. 최초 무료 서버는 이 대기 모드로 배포할 수 있습니다. 공식 Site 접근값을 Render로 전달할 명시적 승인을 받은 뒤 비밀 환경변수로 연결합니다.

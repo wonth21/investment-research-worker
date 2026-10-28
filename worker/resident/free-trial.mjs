@@ -6,12 +6,17 @@ import {Ledger} from './ledger.mjs';
 import {SiteClient} from './site-client.mjs';
 import {ResidentWorker} from './main.mjs';
 
+function trialPort(env) {
+  const port = Number(env.PORT || 10000);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('TRIAL_PORT_INVALID');
+  return port;
+}
+
 /** A separate, unpaid-only trial: never use a persistent or paid-request ledger. */
 export function freeTrialConfig(env = process.env) {
   const config = configFromEnv({SITE_URL: env.SITE_URL,
     SITE_SERVICE_BEARER: env.SITE_SERVICE_BEARER, OPENAI_API_KEY: ''});
-  const port = Number(env.PORT || 10000);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('TRIAL_PORT_INVALID');
+  const port = trialPort(env);
   return Object.freeze({...config, openaiKey: '', statePath: ':memory:',
     healthHost: '0.0.0.0', healthPort: port});
 }
@@ -44,11 +49,15 @@ export async function startFreeTrial({env = process.env, port,
   clientFactory = config => new SiteClient(config),
   workerFactory = (config, options) => new ResidentWorker(config, options),
   log = record => process.stdout.write(JSON.stringify(record) + '\n')} = {}) {
-  const config = freeTrialConfig(env);
-  const ledger = new Ledger(':memory:', {secrets: [config.siteToken, env.OPENAI_API_KEY]});
-  const site = new FreeTrialSiteClient(config, clientFactory(config));
-  const worker = workerFactory(config, {site, ledger, log: () => {}});
-  let phase = 'running', stopping = false, closed = false, stopPromise;
+  const awaitingConnection = !env.SITE_URL || !env.SITE_SERVICE_BEARER;
+  const config = awaitingConnection ? {healthHost: '0.0.0.0', healthPort: trialPort(env)} : freeTrialConfig(env);
+  // Deployment can be reviewed without transmitting a Site credential. This
+  // dormant branch has no client, worker, ledger, or external network activity.
+  const ledger = awaitingConnection ? null : new Ledger(':memory:', {secrets: [config.siteToken, env.OPENAI_API_KEY]});
+  const site = awaitingConnection ? null : new FreeTrialSiteClient(config, clientFactory(config));
+  const worker = awaitingConnection ? null : workerFactory(config, {site, ledger, log: () => {}});
+  let phase = awaitingConnection ? 'awaiting-connection' : 'running';
+  let stopping = false, closed = false, stopPromise;
   const server = http.createServer((req, res) => {
     if (req.method !== 'GET' || !['/', '/health'].includes(req.url)) {
       res.writeHead(404, {'cache-control': 'no-store'}).end();
@@ -65,10 +74,11 @@ export async function startFreeTrial({env = process.env, port,
       server.listen(port ?? config.healthPort, config.healthHost, resolve);
     });
   } catch (error) {
-    ledger.close();
+    ledger?.close();
     throw new Error('TRIAL_LISTEN_FAILED');
   }
   const completion = Promise.resolve().then(async () => {
+    if (awaitingConnection) return;
     if (stopping) { phase = 'stopped'; return; }
     try {
       ledger.recover();
@@ -84,10 +94,10 @@ export async function startFreeTrial({env = process.env, port,
   const stop = () => {
     if (stopPromise) return stopPromise;
     stopping = true;
-    worker.stop();
+    worker?.stop();
     // ResidentWorker aborts in-flight work and performs bounded Site checkpointing.
     stopPromise = completion.finally(() => {
-      if (!closed) { closed = true; ledger.close(); }
+      if (!closed) { closed = true; ledger?.close(); }
       server.closeAllConnections();
       return new Promise(resolve => server.close(resolve));
     }).finally(() => {
