@@ -1,0 +1,31 @@
+[Unit]
+Description=Investment research resident worker
+Documentation=file:/opt/investment-research/worker-deploy/README.ko.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=research-worker
+Group=research-worker
+WorkingDirectory=/opt/investment-research
+ExecStart=/usr/bin/node /opt/investment-research/worker/resident/main.mjs
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=45
+StateDirectory=investment-research
+StateDirectoryMode=0700
+Environment=NODE_ENV=production
+Environment=WORKER_STATE_PATH=/var/lib/investment-research/resident.sqlite
+Environment=WORKER_HEALTH_HOST=127.0.0.1
+Environment=WORKER_HEALTH_PORT=8788
+PassEnvironment=SITE_URL SITE_SERVICE_BEARER OPENAI_API_KEY WORKER_IDLE_SECONDS WORKER_POLL_SECONDS
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/investment-research
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

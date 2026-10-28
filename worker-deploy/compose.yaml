@@ -1,0 +1,33 @@
+services:
+  research-worker:
+    build:
+      context: ..
+      dockerfile: worker-deploy/Dockerfile
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      SITE_URL: ${SITE_URL:?Export SITE_URL in the current process}
+      SITE_SERVICE_BEARER: ${SITE_SERVICE_BEARER:?Inject official Site service access into the current process}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      WORKER_STATE_PATH: /data/resident.sqlite
+      WORKER_HEALTH_HOST: 127.0.0.1
+      WORKER_HEALTH_PORT: '8788'
+      WORKER_IDLE_SECONDS: ${WORKER_IDLE_SECONDS:-60}
+      WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-3}
+    volumes:
+      - resident-state:/data
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    stop_grace_period: 45s
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+volumes:
+  resident-state:

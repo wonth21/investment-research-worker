@@ -1,0 +1,6 @@
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+resident-data/
+node_modules/

@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+import http from 'node:http';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+import {localRequestStatus,resolveStoredRequest} from './reconcile.mjs';
+import {configFromEnv,safeError} from './config.mjs';
+import {Ledger} from './ledger.mjs';
+import {SiteClient} from './site-client.mjs';
+import {AIEngine,aiEnabled} from './ai-engine.mjs';
+import {RuntimeBudget,BudgetedSite,interruptibleSleep,isWorkerYield,yieldError} from './runtime-budget.mjs';
+export class ResidentWorker{
+ constructor(config,{site=new SiteClient(config),ledger=new Ledger(config.statePath,{secrets:[config.siteToken,config.openaiKey]}),fetchImpl=fetch,sleep,log=record=>process.stdout.write(JSON.stringify(record)+'\n'),clock,budgetFactory=options=>new RuntimeBudget(options)}={}){Object.assign(this,{config,site,ledger,fetchImpl,sleep,log,clock,budgetFactory});this.stopping=false;this.controller=new AbortController();this.state={mode:'resident-worker',status:'starting',startedAt:new Date().toISOString(),lastCycleAt:null,lastVerifiedAt:null,cycles:0,lastError:null,aiStatus:'not-started'};}
+ health(){return {...this.state,ok:!['fatal','access-required'].includes(this.state.status),pendingAiRequests:this.ledger.pending().length,verification:'Process heartbeat only; not proof of goal completion.'};}
+ async checkpoint(reason,{reclaim=false}={}){
+  const previous=this.currentClaim;if(!previous?.runId)return null;
+  let verified;
+  try{verified=await this.activeSite.control('complete',{runId:previous.runId,actionReason:reason},{maintenance:true,final:true,timeoutMs:10000});}
+  catch(e){this.checkpointUncertain=true;throw e;}
+  this.currentClaim=null;
+  this.lastCheckpointAt=this.budget.clock();
+  this.ledger.meta('lastVerified',{at:new Date().toISOString(),verification:verified});
+  this.state.lastVerifiedAt=new Date().toISOString();
+  if(reclaim){
+   this.budget.check({write:true});
+   const next=await this.activeSite.control('claim',{},{maintenance:true});
+   if(!next.claimed)throw yieldError('WORKER_LEASE_LOST');
+   // AIEngine and ResearchTools retain this object; replace its contents, not its identity.
+   for(const key of Object.keys(previous))delete previous[key];
+   Object.assign(previous,next);this.currentClaim=previous;
+   this.heartbeatAt=this.budget.clock();
+  }
+  return verified;
+ }
+ async maintain(force=false){
+  this.budget.check();
+  if(!this.currentClaim)return;
+  const time=this.budget.clock();
+  // Begin well before four minutes, leaving time for the checkpoint HTTP request.
+  if(time-this.lastCheckpointAt>=180000)await this.checkpoint('yield',{reclaim:true});
+  if(time-this.reassessedAt>=300000){
+   this.reassessedAt=time;
+   const status=await this.activeSite.request('/api/research/continuation',undefined,{maintenance:true});
+   this.ledger.meta('lastReassessment',{at:new Date().toISOString(),metrics:status.metrics,nextActions:status.nextActions});
+   const active=status.execution?.activeRun;
+   if(active&&active.id!==this.currentClaim.runId)throw yieldError('WORKER_LEASE_LOST');
+   if(Array.isArray(status.nextActions)&&status.nextActions.length&&status.nextActions.every(a=>a.kind==='inspect'))throw yieldError('WORKER_NO_WORK');
+  }
+  if(force||this.budget.clock()-this.heartbeatAt>45000){
+   await this.activeSite.control('heartbeat',{runId:this.currentClaim.runId,capabilities:{aiKeyAvailable:!!this.config.openaiKey,workerVersion:'resident-worker-v2'}},{maintenance:true});
+   this.heartbeatAt=this.budget.clock();
+  }
+ }
+ async cycle(){
+  this.budget=this.budgetFactory({clock:this.clock,signal:this.controller.signal});
+  this.activeSite=new BudgetedSite(this.site,this.budget,()=>this.maintain(),()=>this.currentClaim?.runId);
+  this.currentClaim=null;this.checkpointUncertain=false;
+  this.lastCheckpointAt=this.heartbeatAt=this.reassessedAt=this.budget.clock();
+  this.state.lastCycleAt=new Date().toISOString();
+  try{
+   this.budget.check();
+   const instructions=await this.activeSite.request('/api/lab/worker-instructions');
+   let plan=null;
+   try{plan=await this.activeSite.request('/api/research/execution-plan');}
+   catch(e){if(isWorkerYield(e)||e.message==='SITE_ACCESS_REQUIRED')throw e;}
+   this.budget.configure(plan); // One lookup only; a temporary error keeps 15 minutes / 60 calls.
+   if(plan?.status==='paused'||plan?.status==='not-authorized'||plan?.recommendedBudgetSeconds===0){this.state.status=plan.status==='paused'?'paused':'waiting';return {status:this.state.status};}
+   const claim=await this.activeSite.control('claim',{});
+   if(!claim.claimed){this.state.status=claim.paused?'paused':'waiting';return {status:this.state.status};}
+   this.currentClaim={...claim};this.lastCheckpointAt=this.budget.clock();
+   this.state.status='working';await this.maintain(true);
+   const collection=this.currentClaim.allowedActions?.write?.includes('/api/lab/cloud-pump')?await this.activeSite.request('/api/lab/cloud-pump',{maxSteps:12}):null;
+   await this.maintain();
+   const actionable=(this.currentClaim.nextActions||[]).some(a=>['learning','reviews','documents','reports'].includes(a.kind)||a.kind==='search'&&this.currentClaim.aiPolicy?.webSearchEnabled===true),knownResponse=this.ledger.pending().some(r=>['polling','complete'].includes(r.state)&&r.response_id);
+   let result={status:aiEnabled(this.currentClaim.aiPolicy,this.config.openaiKey)?'no-analyst-work':'ai-not-authorized',writes:0};
+   if(aiEnabled(this.currentClaim.aiPolicy,this.config.openaiKey)&&(actionable||knownResponse)){
+    const engine=new AIEngine({site:this.activeSite,ledger:this.ledger,config:this.config,fetchImpl:this.fetchImpl,sleep:this.sleep,heartbeat:force=>this.maintain(force),runtime:this.budget});
+    result=await engine.run(this.currentClaim,{instructions,nextActions:this.currentClaim.nextActions||[],collection,mandate:'Use original sources, supported provisional predictions, immutable historical cases, actual outcome comparisons, saved lessons, and independent same-Site readback. No trade/purchase/key/consent changes.'});
+   }
+   this.state.aiStatus=result.status;if(this.stopping)throw yieldError('WORKER_STOPPING');
+   const reason=result.reason==='budget'?'budget':result.status==='ai-polling'?'yield':result.status==='uncertain-request-needs-review'?'transient_error':!collection?.productiveSteps&&result.writes===0?'waiting':'yield';
+   await this.checkpoint(reason);
+   const readback=await this.activeSite.request('/api/research/continuation',undefined,{maintenance:true,final:true,timeoutMs:10000});
+   this.ledger.meta('lastReadback',{at:new Date().toISOString(),metrics:readback.metrics,execution:readback.execution});
+   this.state.lastError=null;this.state.status=reason==='waiting'?'waiting':'ready';this.state.cycles++;
+   this.state.budget=this.budget.snapshot();
+   this.log({event:'cycle_verified',cycles:this.state.cycles,aiStatus:this.state.aiStatus,budget:this.state.budget,goalCompleted:false});
+   return {status:this.state.status,result};
+  }catch(e){
+   const code=safeError(e);this.state.lastError=code;
+   this.state.status=code==='SITE_ACCESS_REQUIRED'||code==='AI_ACCESS_REQUIRED'?'access-required':isWorkerYield(e)?'waiting':'retry-wait';
+   if(this.currentClaim?.runId&&!this.checkpointUncertain)await this.checkpoint(code==='WORKER_BUDGET'?'budget':code==='WORKER_NO_WORK'?'waiting':'transient_error').catch(()=>{});
+   this.state.budget=this.budget.snapshot();
+   this.log({event:'cycle_yield',code,budget:this.state.budget,goalCompleted:false});
+   return {status:this.state.status,code};
+  }
+ }
+ async run({once=false}={}){this.ledger.recover();while(!this.stopping){const result=await this.cycle();if(once||this.stopping)break;const seconds=result.status==='ready'?5:result.status==='access-required'?Math.max(300,this.config.idleSeconds):result.code==='AI_PROVIDER_WAIT'?900:this.config.idleSeconds;for(let elapsed=0;elapsed<seconds&&!this.stopping;elapsed++)await interruptibleSleep(1000,this.controller.signal,this.sleep).catch(e=>{if(!isWorkerYield(e))throw e;});}this.state.status='stopped';}
+ stop(){this.stopping=true;this.controller.abort();}
+}
+export async function start(config,args=process.argv.slice(2)){
+ if(args.includes('--status')||args.includes('--resolve-request')){const ledger=new Ledger(config?.statePath||path.resolve(process.env.WORKER_STATE_PATH||'resident-data/resident.sqlite'),{secrets:[config?.siteToken||process.env.SITE_SERVICE_BEARER,config?.openaiKey||process.env.OPENAI_API_KEY]});try{if(args.includes('--status')){if(args.length!==1)throw new Error('CLI_ARGUMENTS_INVALID');process.stdout.write(JSON.stringify(localRequestStatus(ledger))+'\n');return;}const at=args.indexOf('--resolve-request'),ri=args.indexOf('--response-id');if(at<0||ri<0||args.length!==4)throw new Error('CLI_ARGUMENTS_INVALID');const key=config?.openaiKey||process.env.OPENAI_API_KEY;if(!key||/[^\x21-\x7e]/.test(key))throw new Error('OPENAI_API_KEY_REQUIRED');const engine=new AIEngine({site:null,ledger,config:{openaiKey:key}});const result=await resolveStoredRequest(ledger,args[at+1],args[ri+1],{loadResponse:id=>engine.provider('/'+id)});process.stdout.write(JSON.stringify(result)+'\n');return;}finally{ledger.close();}}
+ if(args.some(a=>!['--check','--once'].includes(a))||args.length>1)throw new Error('CLI_ARGUMENTS_INVALID');config=config||configFromEnv();if(args.includes('--check')){process.stdout.write(JSON.stringify({configurationValid:true,siteOrigin:config.origin,aiKeyProvided:!!config.openaiKey,credentialsPrinted:false})+'\n');return;}const worker=new ResidentWorker(config),server=http.createServer((req,res)=>{if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404).end();return;}res.writeHead(worker.health().ok?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(worker.health()));});await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(config.healthPort,config.healthHost,resolve);});const stop=()=>worker.stop();process.once('SIGTERM',stop);process.once('SIGINT',stop);try{await worker.run({once:args.includes('--once')});}finally{server.closeAllConnections();server.close();worker.ledger.close();process.off('SIGTERM',stop);process.off('SIGINT',stop);}}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)start().catch(e=>{process.stderr.write(JSON.stringify({event:'startup_failed',code:safeError(e),credentialsPrinted:false})+'\n');process.exitCode=1;});
