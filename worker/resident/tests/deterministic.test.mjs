@@ -17,8 +17,8 @@ test('deterministic pass saves actual report, price task, audit cursor and event
   ['/api/research/report?id='+id]:{report:{id,resultHash:'hash'}},
   '/api/research/learning-prices':{taskId,status:'complete',newBars:2,storedBars:2},
   ['/api/research/learning-prices?id='+taskId]:{task:{id:taskId,status:'complete',storedBars:2}},
-  '/api/research/audit-step':{pass:3,passComplete:false,scanned:20,enqueued:1},
-  '/api/research/audit':{cursor:{pass:3,complete:false,scanned:140}},
+  '/api/research/audit-step':{pass:3,passComplete:false,scanned:20,enqueued:1,changes:[{id,kind:'enqueued',queryIds:[queryId]}]},
+  ['/api/research/audit?ids='+id]:{cursor:{pass:3,complete:false,scanned:140},items:[{id,attempts:[{queryId,outcome:'queued'}]}]},
   '/api/research/event-step':{queryId,status:'queued'},
   ['/api/research/search-status?ids='+queryId]:{queries:[{id:queryId,status:'queued'}]},
  };
@@ -50,6 +50,34 @@ test('a due-only audit without a pass identifier is an aggregate observation rat
   const result=await deterministicPass({site:{async request(_path,body){return body?{scanned:0,enqueued:1,passComplete:true}:{cursor:{pass:3,scanned:100,complete:true}};}},
    claim,instructions:{audit:instructions.audit},ledger});
   assert.equal(result.writes,0);assert.equal(result.observations[0].verified,false);
+ }finally{ledger.close();}
+});
+
+test('audit cursor scans are verified bookkeeping and only new follow-up or resolution work is productive',async()=>{
+ const ledger=new Ledger(':memory:');
+ try{
+  const proof={kind:'stored-document-excerpt',evidenceIds:[taskId]},item={id,state:'resolved',resolutionEvidence:proof,attempts:[{queryId,outcome:'queued'}]};
+  for(const [changes,productive] of [[[],false],[[{id,kind:'enqueued',queryIds:[queryId]}],true],[[{id,kind:'resolved',resolutionEvidence:proof}],true]]){
+   const result=await deterministicPass({site:{async request(path,body){if(body)return {pass:3,scanned:100,passComplete:false,changes};assert.equal(path,'/api/research/audit'+(changes.length?'?ids='+id:''));return {cursor:{pass:3,scanned:200,complete:false},items:[item]};}},claim,instructions:{audit:instructions.audit},ledger});
+   assert.equal(result.observations[0].verified,true);
+   assert.equal(result.observations[0].productive,productive);
+   assert.equal(result.writes,Number(productive));
+   assert.equal(ledger.getMeta('deterministic:audit').readback.cursor.scanned,200);
+  }
+ }finally{ledger.close();}
+});
+
+test('audit useful progress requires exact owned changed items, not aggregate counts or arbitrary paths',async()=>{
+ const ledger=new Ledger(':memory:'),change={id,kind:'enqueued',queryIds:[queryId]};
+ try{
+  for(const changes of [[change],[{...change,id:'../../other'}]]){
+   let reads=0;
+   await assert.rejects(deterministicPass({site:{async request(_path,body){if(body)return {pass:3,scanned:1,passComplete:false,changes};reads++;return {cursor:{pass:3,scanned:1,complete:false},items:[],counts:{resolved:100}};}},claim,instructions:{audit:instructions.audit},ledger}),/DETERMINISTIC_READBACK_MISMATCH/);
+   assert.equal(reads,changes[0].id===id?1:0);
+  }
+  const proof={kind:'stored-document-excerpt',evidenceIds:[taskId]},result=await deterministicPass({site:{async request(_path,body){return body?{scanned:0,resolved:1,changes:[{id,kind:'resolved',resolutionEvidence:proof}]}:{items:[{id,state:'resolved',resolutionEvidence:proof}]};}},claim,instructions:{audit:instructions.audit},ledger});
+  assert.equal(result.writes,1);assert.equal(result.observations[0].verified,true);
+  await assert.rejects(deterministicPass({site:{async request(_path,body){return body?{scanned:0,resolved:1,changes:[{id,kind:'resolved',resolutionEvidence:proof}]}:{items:[{id,state:'resolved',resolutionEvidence:{...proof,evidenceIds:[queryId]}}]};}},claim,instructions:{audit:instructions.audit},ledger}),/DETERMINISTIC_READBACK_MISMATCH/);
  }finally{ledger.close();}
 });
 
@@ -99,4 +127,17 @@ test('local launcher sends credentials only through process environment and clea
  assert.equal(environmentAtSpawn.SITE_SERVICE_BEARER,'site-secret');assert.equal(environmentAtSpawn.OPENAI_API_KEY,'ai-secret');
  assert.equal(options.shell,false);assert.equal(options.env.SITE_SERVICE_BEARER,undefined);assert.equal(options.env.OPENAI_API_KEY,undefined);
  assert.ok(!output.join('').includes('site-secret'));assert.ok(!output.join('').includes('ai-secret'));
+});
+
+test('forward numeric forecasts and realized comparisons require exact persisted readback, and duplicate reads are not progress',async()=>{
+ const ledger=new Ledger(':memory:'),forecastId='d'.repeat(64),comparisonId='e'.repeat(64),predictionHash='f'.repeat(64);
+ const offered={quantForward:{step:'/api/research/quant-forward'}};
+ let stage='frozen',created=true,bad=false;
+ const site={async request(path,body){if(body)return {forecastId,comparisonId,comparisonHash:predictionHash,status:stage,created,productive:created,newForecasts:stage==='frozen'?1:0,evaluated:stage==='compared'?1:0};assert.equal(path,'/api/research/quant-forward?id='+forecastId);return {forecast:{id:forecastId,snapshot:{predictionHash}},comparison:stage==='compared'?{id:bad?'wrong':comparisonId,comparisonHash:predictionHash,predictionHash,result:{returnError:.1}}:null};}};
+ try{
+  assert.equal((await deterministicPass({site,claim,instructions:offered,ledger})).writes,1);
+  stage='compared';assert.equal((await deterministicPass({site,claim,instructions:offered,ledger})).writes,1);
+  created=false;assert.equal((await deterministicPass({site,claim,instructions:offered,ledger})).writes,0);
+  bad=true;await assert.rejects(deterministicPass({site,claim,instructions:offered,ledger}),/DETERMINISTIC_READBACK_MISMATCH/);
+ }finally{ledger.close();}
 });

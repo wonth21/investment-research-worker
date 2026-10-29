@@ -7,7 +7,7 @@ import {SiteClient} from './site-client.mjs';
 import {ResidentWorker} from './main.mjs';
 
 const STEPS=new Set(['/api/research/report-step','/api/research/audit-step',
- '/api/research/event-step','/api/research/learning-prices']);
+ '/api/research/event-step','/api/research/learning-prices','/api/research/quant-forward']);
 function trialPort(env){const port=Number(env.PORT||10000);if(!Number.isInteger(port)||port<1||port>65535)throw new Error('TRIAL_PORT_INVALID');return port;}
 
 /** Ephemeral free service: paid requests are impossible, even with a key in env. */
@@ -36,7 +36,9 @@ export class FreeTrialSiteClient{
   if(url.origin!==this.origin||!path.startsWith('/api/')||url.hash||/resident-ai-(reserve|settle)/.test(url.pathname))throw new Error('TRIAL_PATH_DENIED');
   if(body!==undefined){
    const empty=body&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).length===0;
-   const pump=path==='/api/lab/cloud-pump'&&body&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).length===1&&body.maxSteps===12;
+   const pump=path==='/api/lab/cloud-pump'&&body&&typeof body==='object'&&!Array.isArray(body)&&
+    Object.keys(body).every(k=>['maxSteps','maxDocuments'].includes(k))&&body.maxSteps===12&&
+    (body.maxDocuments===undefined||Number.isInteger(body.maxDocuments)&&body.maxDocuments>=0&&body.maxDocuments<=12);
    if(!pump&&!(STEPS.has(path)&&empty))throw new Error('TRIAL_WRITE_DENIED');
   }
   return this.client.request(path,body,options);

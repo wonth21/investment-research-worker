@@ -1,5 +1,7 @@
+import {isDeepStrictEqual} from 'node:util';
 const HEX=/^[a-f0-9]{64}$/;
 const STAGES=[
+ {name:'quant-forward',path:'/api/research/quant-forward',read:'/api/research/quant-forward',advertised:i=>i?.quantForward?.step},
  {name:'report',path:'/api/research/report-step',read:'/api/research/reports',extraRead:'/api/research/report',advertised:i=>i?.reports?.step},
  {name:'learning-prices',path:'/api/research/learning-prices',read:'/api/research/learning-prices',advertised:i=>i?.learning?.pricesStep},
  {name:'audit',path:'/api/research/audit-step',read:'/api/research/audit',advertised:i=>i?.audit?.step},
@@ -31,19 +33,42 @@ export async function deterministicPass({site,claim,instructions,ledger,reportsO
    throw error;
   }
   let readback,verified=false,productive=false;
-  if(stage.name==='report'&&HEX.test(result?.reportId||'')){
+  if(stage.name==='quant-forward'&&HEX.test(result?.forecastId||'')){
+   readback=await site.request(stage.read+'?id='+result.forecastId);
+   const forecast=readback?.forecast,comparison=readback?.comparison;
+   verified=forecast?.id===result.forecastId&&HEX.test(forecast?.snapshot?.predictionHash||'')&&
+    (!result.predictionHash||forecast.snapshot.predictionHash===result.predictionHash)&&
+    (result.status!=='compared'||comparison?.id===result.comparisonId&&
+     HEX.test(result.comparisonHash||'')&&comparison.comparisonHash===result.comparisonHash&&comparison.predictionHash===forecast.snapshot.predictionHash&&!!comparison?.result);
+   if(!verified)throw new Error('DETERMINISTIC_READBACK_MISMATCH');
+   productive=verified&&result.created===true&&result.productive===true&&
+    (result.status==='frozen'&&result.newForecasts===1||result.status==='compared'&&result.evaluated===1);
+  }else if(stage.name==='report'&&HEX.test(result?.reportId||'')){
    readback=await site.request('/api/research/report?id='+result.reportId);
    verified=readback?.report?.id===result.reportId&&(!result.resultHash||readback.report.resultHash===result.resultHash);
    if(!verified)throw new Error('DETERMINISTIC_READBACK_MISMATCH');
    // Re-reading an unchanged report is verification, not new analysis progress.
    productive=verified&&result.created===true;
   }else if(stage.name==='audit'){
-   readback=await site.request(stage.read);
+   const changes=Array.isArray(result?.changes)?result.changes:[];
+   const validChanges=changes.length<=100&&changes.every(c=>HEX.test(c?.id||'')&&
+    (c.kind==='resolved'&&c.resolutionEvidence&&typeof c.resolutionEvidence==='object'||
+     c.kind==='enqueued'&&Array.isArray(c.queryIds)&&c.queryIds.length>0&&c.queryIds.length<=12&&c.queryIds.every(id=>HEX.test(id))));
+   if(!validChanges)throw new Error('DETERMINISTIC_READBACK_MISMATCH');
+   readback=await site.request(stage.read+(changes.length?'?ids='+encodeURIComponent([...new Set(changes.map(c=>c.id))].join(',')):''));
    const exactCursor=Number.isInteger(result?.pass);
-   verified=exactCursor&&readback?.cursor?.pass===result.pass&&
+   const cursorVerified=exactCursor&&readback?.cursor?.pass===result.pass&&
     Number(readback.cursor.scanned)>=Number(result.scanned)&&readback.cursor.complete===result.passComplete;
-   if(exactCursor&&!verified)throw new Error('DETERMINISTIC_READBACK_MISMATCH');
-   productive=verified&&(result.scanned>0||result.enqueued>0);
+   const changedItems=new Map((readback?.items||[]).map(item=>[item.id,item]));
+   const changesVerified=changes.length>0&&changes.every(c=>{const item=changedItems.get(c.id);return c.kind==='resolved'?
+    item?.state==='resolved'&&isDeepStrictEqual(item.resolutionEvidence,c.resolutionEvidence):
+    c.queryIds.every(id=>item?.attempts?.some(a=>a.queryId===id));});
+   verified=exactCursor?cursorVerified&&(!changes.length||changesVerified):changesVerified;
+   if((exactCursor||changes.length)&&!verified)throw new Error('DETERMINISTIC_READBACK_MISMATCH');
+   // Advancing the audit cursor verifies bookkeeping. It must not keep a free
+   // worker busy when collection and analysis are waiting. Only newly queued
+   // follow-up work or newly resolved gaps are useful audit progress.
+   productive=verified&&changesVerified;
   }else if(stage.name==='learning-prices'){
    readback=await site.request(stage.read+(HEX.test(result?.taskId||'')?'?id='+result.taskId:''));
    verified=!!result?.taskId&&readback?.task?.id===result.taskId&&
@@ -62,7 +87,7 @@ export async function deterministicPass({site,claim,instructions,ledger,reportsO
   }
   const observation={stage:stage.name,at:new Date().toISOString(),
    status:result?.status||(!result?'waiting':'observed'),verified,productive,
-   reportId:result?.reportId||null,taskId:result?.taskId||null};
+   reportId:result?.reportId||null,taskId:result?.taskId||null,forecastId:result?.forecastId||null};
   ledger.meta('deterministic:'+stage.name,{...observation,result,readback});
   observations.push(observation);
  }

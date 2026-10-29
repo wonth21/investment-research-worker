@@ -4,7 +4,7 @@ import {freeTrialConfig,FreeTrialSiteClient,UnpaidProgressLedger,startFreeTrial}
 import {READ_PATHS,WRITE_PATHS} from '../config.mjs';
 const env={SITE_URL:'https://site.test',SITE_SERVICE_BEARER:'private-site-value',
  OPENAI_API_KEY:'paid-key-must-never-be-used',WORKER_STATE_PATH:'/var/data/paid.sqlite',PORT:'10000'};
-const allowedSteps=new Set(['/api/research/report-step','/api/research/audit-step','/api/research/event-step','/api/research/learning-prices']);
+const allowedSteps=new Set(['/api/research/report-step','/api/research/audit-step','/api/research/event-step','/api/research/learning-prices','/api/research/quant-forward']);
 
 test('free configuration permanently discards paid keys and durable paid state; progress storage cannot record a paid request',()=>{
  const config=freeTrialConfig(env);assert.equal(config.openaiKey,'');assert.equal(config.freeOnly,true);
@@ -25,8 +25,17 @@ test('free transport allows only fixed free steps and blocks paid controls and a
  assert.throws(()=>site.request('/api/research/resident-ai-reserve'),/TRIAL_PATH_DENIED/);
  assert.throws(()=>site.request('https://other.test/api/lab/cloud-pump',{maxSteps:12}),/TRIAL_PATH_DENIED/);
  assert.throws(()=>site.request('/api/lab/cloud-pump',{maxSteps:13}),/TRIAL_WRITE_DENIED/);
+ for(const maxDocuments of [-1,13,1.5,'1'])assert.throws(()=>site.request('/api/lab/cloud-pump',{maxSteps:12,maxDocuments}),/TRIAL_WRITE_DENIED/);
+ assert.throws(()=>site.request('/api/lab/cloud-pump',{maxSteps:12,maxDocuments:0,includeAI:true}),/TRIAL_WRITE_DENIED/);
  await site.request('/api/lab/cloud-pump',{maxSteps:12});await site.control('claim',{});
- assert.equal(calls.length,6);
+ assert.equal(calls.length,7);
+});
+
+test('free pump accepts the validated remaining document allowance without permitting other mutable options',async()=>{
+ const calls=[],site=new FreeTrialSiteClient(freeTrialConfig(env),{queuedOriginals:new Map(),request(...args){calls.push(args);}});
+ await site.request('/api/lab/cloud-pump',{maxSteps:12,maxDocuments:0});
+ await site.request('/api/lab/cloud-pump',{maxSteps:12,maxDocuments:12});
+ assert.deepEqual(calls.map(c=>c[1].maxDocuments),[0,12]);
 });
 
 test('actual free worker repeats bounded cycles while awake, verifies report storage, and health never starts a cycle',async()=>{

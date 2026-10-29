@@ -18,11 +18,11 @@
 
 기존 무료 웹 서비스를 갱신할 때는 해당 서비스의 시작 명령을 `node worker/resident/free-trial.mjs`로 유지하고, 빌드에서 `node --test worker/resident/tests/*.test.mjs`를 실행합니다. Node.js 22.13 이상과 `SITE_URL`, 동일 비공개 Site의 `SITE_SERVICE_BEARER`를 Render의 승인된 비밀 환경변수로 전달합니다. 공개 포트는 `PORT`를 사용하고 `0.0.0.0`에 바인딩합니다. 공개 `/health`는 상태를 읽기만 하며 새 연구 작업을 만들지 않습니다.
 
-새 무료 미리보기용 Blueprint 예시는 `worker-deploy/render-free.yaml`입니다. 이 묶음 최상위의 `render-paid.yaml`은 유료 Background Worker 예시이므로 무료 서비스에 적용할 파일과 혼동하지 않습니다. 이미 만들어 둔 서비스가 있다면 같은 서비스를 갱신하고 중복 생성하지 않습니다.
+새 무료 미리보기용 Blueprint 예시는 `worker-deploy/render-free.yaml`입니다. 이 저장소 최상위의 `render.yaml`은 무료 웹 서비스 예시입니다. 유료 Background Worker 예시는 `render-paid.yaml`에 별도로 보관하므로 비용 승인 없이 적용하지 않습니다. 이미 만들어 둔 서비스가 있다면 같은 서비스를 갱신하고 중복 생성하지 않습니다.
 
 ## 유료 상주 워커로 전환할 때
 
-비용 승인을 받은 뒤에만 서버를 생성하거나 무료 요금제를 변경합니다. 이 묶음의 `render-paid.yaml`은 인스턴스 한 대와 `/var/data` 영구 디스크를 사용합니다. 비공개 Git 저장소 연결, 서버·디스크 요금과 지역을 최종 화면에서 확인합니다. 접근값은 Render 비밀 환경변수에만 전달하며 소스·로그·명령 인자·`.env` 파일에 넣지 않습니다.
+비용 승인을 받은 뒤에만 서버를 생성하거나 무료 요금제를 변경합니다. 이 저장소의 `render-paid.yaml`은 인스턴스 한 대와 `/var/data` 영구 디스크를 사용하는 유료 예시입니다. 비공개 Git 저장소 연결, 서버·디스크 요금과 지역을 최종 화면에서 확인합니다. 접근값은 Render 비밀 환경변수에만 전달하며 소스·로그·명령 인자·`.env` 파일에 넣지 않습니다.
 
 정상 상주 워커는 `WORKER_STATE_PATH=/var/data/resident.sqlite`를 유지합니다. 이 영구 기록은 불명확한 유료 요청의 중복 제출을 막기 위한 것으로, 지우거나 무료 임시 파일로 대체하지 않습니다. AI 분석에는 별도의 OpenAI API 키와 Site에서 승인한 모델·실제 토큰/검색 단가·요청별 최대 비용·일일 비용·최대 횟수·백그라운드 전송 동의가 모두 필요합니다. 키 등록이나 ChatGPT 이용권만으로 이 조건을 대신하지 않습니다.
 

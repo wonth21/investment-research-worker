@@ -11,11 +11,26 @@ import {deterministicPass} from './deterministic.mjs';
 import {RuntimeBudget,BudgetedSite,interruptibleSleep,isWorkerYield,yieldError} from './runtime-budget.mjs';
 export class ResidentWorker{
  constructor(config,{site=new SiteClient(config),ledger=new Ledger(config.statePath,{secrets:[config.siteToken,config.openaiKey]}),fetchImpl=fetch,sleep,log=record=>process.stdout.write(JSON.stringify(record)+'\n'),clock,budgetFactory=options=>new RuntimeBudget(options)}={}){Object.assign(this,{config,site,ledger,fetchImpl,sleep,log,clock,budgetFactory});this.stopping=false;this.controller=new AbortController();this.state={mode:'resident-worker',status:'starting',startedAt:new Date().toISOString(),lastCycleAt:null,lastVerifiedAt:null,cycles:0,lastError:null,aiStatus:'not-started'};}
- health(){return {...this.state,ok:!['fatal','access-required'].includes(this.state.status),executionMode:this.config.freeOnly?'free-deterministic':'resident',aiKeyAvailable:!!this.config.openaiKey,pendingAiRequests:this.ledger.pending().length,verification:'Process heartbeat only; not proof of goal completion.'};}
+ health(){return {...this.state,ok:!['fatal','access-required'].includes(this.state.status),executionMode:this.config.freeOnly?'free-deterministic':'resident',aiKeyAvailable:!!this.config.openaiKey,pendingAiRequests:this.ledger.pending().length,accessRefresh:{automatic:false,requiredAction:'Refresh same-Site official service access in the trusted launcher when access is rejected. This standalone process cannot call get_site.'},verification:'Process heartbeat only; not proof of goal completion.'};}
+ capabilities(){return {aiKeyAvailable:!!this.config.openaiKey,workerVersion:'resident-worker-v3',executionMode:this.config.freeOnly?'free-deterministic':'resident',aiStatus:this.state.aiStatus,accessRefreshSupported:false};}
+ async collect(){
+  if(!this.currentClaim.allowedActions?.write?.includes('/api/lab/cloud-pump')||
+    this.pumpCalls&&!this.budget.pumpDocumentLimitSupported)return null;
+  const body={maxSteps:12,...(this.budget.pumpDocumentLimitSupported?{maxDocuments:this.budget.remainingDocuments}:{})};
+  this.pumpCalls++;
+  const result=await this.activeSite.request('/api/lab/cloud-pump',body);
+  this.budget.recordPump(result);
+  if(result?.checkedAt&&this.currentClaim.allowedActions?.read?.includes('/api/lab/cloud-status')){
+   const readback=await this.activeSite.request('/api/lab/cloud-status');
+   if(readback?.pulse?.checkedAt!==result.checkedAt||readback.pulse.productiveSteps!==result.productiveSteps)throw new Error('DETERMINISTIC_READBACK_MISMATCH');
+   this.ledger.meta('lastCollection',{checkedAt:result.checkedAt,productiveSteps:result.productiveSteps,verified:true});
+  }
+  return result;
+ }
  async checkpoint(reason,{reclaim=false}={}){
   const previous=this.currentClaim;if(!previous?.runId)return null;
   let verified;
-  try{verified=await this.activeSite.control('complete',{runId:previous.runId,actionReason:reason},{maintenance:true,final:true,timeoutMs:10000});}
+  try{verified=await this.activeSite.control('complete',{runId:previous.runId,actionReason:reason,capabilities:this.capabilities()},{maintenance:true,final:true,timeoutMs:10000});}
   catch(e){this.checkpointUncertain=true;throw e;}
   this.currentClaim=null;
   this.lastCheckpointAt=this.budget.clock();
@@ -41,13 +56,17 @@ export class ResidentWorker{
   if(time-this.reassessedAt>=300000){
    this.reassessedAt=time;
    const status=await this.activeSite.request('/api/research/continuation',undefined,{maintenance:true});
-   this.ledger.meta('lastReassessment',{at:new Date().toISOString(),metrics:status.metrics,nextActions:status.nextActions});
+   const plan=await this.activeSite.request('/api/research/execution-plan',undefined,{maintenance:true});
+   this.currentPlan=plan;
+   this.ledger.meta('lastReassessment',{at:new Date().toISOString(),metrics:status.metrics,nextActions:status.nextActions,ready:plan?.counts?.ready});
    const active=status.execution?.activeRun;
    if(active&&active.id!==this.currentClaim.runId)throw yieldError('WORKER_LEASE_LOST');
+   if(plan?.status==='paused'||plan?.status==='not-authorized')throw yieldError('WORKER_POLICY_CHANGED');
+   if(plan?.counts?.ready===0)throw yieldError('WORKER_NO_WORK');
    if(Array.isArray(status.nextActions)&&status.nextActions.length&&status.nextActions.every(a=>a.kind==='inspect'))throw yieldError('WORKER_NO_WORK');
   }
   if(force||this.budget.clock()-this.heartbeatAt>45000){
-   await this.activeSite.control('heartbeat',{runId:this.currentClaim.runId,capabilities:{aiKeyAvailable:!!this.config.openaiKey,workerVersion:'resident-worker-v2'}},{maintenance:true});
+   await this.activeSite.control('heartbeat',{runId:this.currentClaim.runId,capabilities:this.capabilities()},{maintenance:true});
    this.heartbeatAt=this.budget.clock();
   }
  }
@@ -60,10 +79,13 @@ export class ResidentWorker{
   try{
    this.budget.check();
    const instructions=await this.activeSite.request('/api/lab/worker-instructions');
+   this.pumpCalls=0;
+   this.budget.documentLimit=Math.min(12,Math.max(0,Number.isInteger(instructions?.documents?.maxPerRun)?instructions.documents.maxPerRun:12));
+   this.budget.pumpDocumentLimitSupported=instructions?.documents?.pumpLimitField==='maxDocuments';
    let plan=null;
    try{plan=await this.activeSite.request('/api/research/execution-plan');}
    catch(e){if(isWorkerYield(e)||e.message==='SITE_ACCESS_REQUIRED')throw e;}
-   this.budget.configure(plan); // One lookup only; a temporary error keeps 15 minutes / 60 calls.
+   this.budget.configure(plan);this.currentPlan=plan; // One initial lookup; reassessments never reset this budget.
    if(plan?.status==='paused'||plan?.status==='not-authorized'||plan?.recommendedBudgetSeconds===0){this.state.status=plan.status==='paused'?'paused':'waiting';return {status:this.state.status};}
    const continuation=await this.activeSite.request('/api/research/continuation');
    this.ledger.meta('lastStartReadback',{at:new Date().toISOString(),metrics:continuation?.metrics,execution:continuation?.execution});
@@ -71,9 +93,9 @@ export class ResidentWorker{
    if(!claim.claimed){this.state.status=claim.paused?'paused':'waiting';return {status:this.state.status};}
    this.currentClaim={...claim};this.lastCheckpointAt=this.budget.clock();
    this.state.status='working';await this.maintain(true);
-   const collection=this.currentClaim.allowedActions?.write?.includes('/api/lab/cloud-pump')?await this.activeSite.request('/api/lab/cloud-pump',{maxSteps:12}):null;
+   let collection=await this.collect();
    await this.maintain();
-   const deterministic=await deterministicPass({site:this.activeSite,claim:this.currentClaim,instructions,ledger:this.ledger});
+   let deterministic=await deterministicPass({site:this.activeSite,claim:this.currentClaim,instructions,ledger:this.ledger});
    this.state.deterministic=deterministic.observations.map(({stage,status,verified,productive})=>({stage,status,verified,productive}));
    const actionable=(this.currentClaim.nextActions||[]).some(a=>['learning','reviews','documents','reports'].includes(a.kind)||a.kind==='search'&&this.currentClaim.aiPolicy?.webSearchEnabled===true),knownResponse=this.ledger.pending().some(r=>['polling','complete'].includes(r.state)&&r.response_id);
    const aiAllowed=!this.config.freeOnly&&aiEnabled(this.currentClaim.aiPolicy,this.config.openaiKey);
@@ -84,7 +106,24 @@ export class ResidentWorker{
     if(result.writes>0)await deterministicPass({site:this.activeSite,claim:this.currentClaim,instructions,ledger:this.ledger,reportsOnly:true});
    }
    this.state.aiStatus=result.status;if(this.stopping)throw yieldError('WORKER_STOPPING');
-   const reason=result.reason==='budget'?'budget':result.status==='ai-polling'?'yield':result.status==='uncertain-request-needs-review'?'transient_error':!collection?.productiveSteps&&result.writes===0&&deterministic.writes===0?'waiting':'yield';
+   let productive=!!collection?.productiveSteps||result.writes>0||deterministic.writes>0;
+   this.state.rounds=1;this.state.productiveRounds=Number(productive);
+   // A completed AI run has already consumed its per-run turns. Continue only
+   // server-owned free steps here; never restart the AI turn limit or submit an
+   // uncertain request again. Each round includes independent verification.
+   const aiYield=['ai-polling','uncertain-request-needs-review','ai-budget-needs-review'].includes(result.status)||result.reason;
+   while(!aiYield&&productive&&this.currentPlan?.counts?.ready>0){
+    await this.maintain();this.budget.check({write:true});
+    collection=await this.collect();
+    deterministic=await deterministicPass({site:this.activeSite,claim:this.currentClaim,instructions,ledger:this.ledger});
+    this.state.deterministic=deterministic.observations.map(({stage,status,verified,productive})=>({stage,status,verified,productive}));
+    productive=!!collection?.productiveSteps||deterministic.writes>0;
+    this.state.rounds++;this.state.productiveRounds+=Number(productive);
+    // No polling merely because the broad plan still lists analyst work that
+    // this free process cannot perform or a provider is cooling down.
+   }
+   this.state.waitReason=!productive?'no-verified-progress':this.config.freeOnly?'analyst-ai-disabled-in-free-mode':result.status;
+   const reason=result.reason==='budget'?'budget':result.status==='ai-polling'?'yield':result.status==='uncertain-request-needs-review'?'transient_error':!productive?'waiting':'yield';
    await this.checkpoint(reason);
    const readback=await this.activeSite.request('/api/research/continuation',undefined,{maintenance:true,final:true,timeoutMs:10000});
    this.ledger.meta('lastReadback',{at:new Date().toISOString(),metrics:readback.metrics,execution:readback.execution});

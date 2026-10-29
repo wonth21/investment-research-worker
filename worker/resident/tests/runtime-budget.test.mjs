@@ -222,3 +222,111 @@ for(const mode of ['pending-post','long-poll-sleep'])test('actual SIGTERM exits 
   assert.ok(performance.now()-sentAt<5000);assert.ok(output.includes('RECOVERED:'+(mode==='pending-post'?'uncertain':'polling')));
  }finally{child.kill('SIGKILL');rmSync(directory,{recursive:true,force:true});}
 });
+
+test('one claimed budget processes multiple productive rounds, reclaims before four minutes and stops when progress ends',async()=>{
+ let now=0,pumps=0,claims=0;const ledger=new Ledger(':memory:');
+ const raw=fakeSite({onRequest:path=>{
+  if(path.endsWith('worker-instructions'))return {documents:{maxPerRun:12,pumpLimitField:'maxDocuments'}};
+  if(path.endsWith('execution-plan'))return {recommendedBudgetSeconds:2700,maxCalls:180,counts:{ready:30}};
+  if(path.endsWith('cloud-pump')){pumps++;now+=100000;return {productiveSteps:pumps<4?1:0};}
+  return {};
+ },onControl:name=>name==='claim'?{...claim('round-run-'+(++claims)),aiPolicy:{enabled:false}}:{checkpointed:true}});
+ const worker=new ResidentWorker({...config,freeOnly:true},{site:raw,ledger,clock:()=>now,log:()=>{}});
+ try{
+  const result=await worker.cycle();assert.equal(result.status,'waiting');assert.equal(pumps,4);
+  assert.equal(worker.state.rounds,4);assert.equal(worker.state.productiveRounds,3);
+  assert.ok(claims>=2);assert.equal(worker.budget.startedAt,0);assert.equal(worker.budget.seconds,2700);
+  assert.equal(worker.budget.calls,raw.requests.length+raw.controls.length);
+  assert.equal(worker.state.aiStatus,'free-mode-ai-disabled');assert.equal(worker.state.waitReason,'no-verified-progress');
+  assert.equal(worker.health().accessRefresh.automatic,false);
+ }finally{ledger.close();}
+});
+
+test('an audit cursor scan cannot prolong a free cycle when all executable research is waiting',async()=>{
+ const ledger=new Ledger(':memory:');let pumps=0,audits=0;
+ const raw=fakeSite({onRequest:path=>{
+  if(path.endsWith('worker-instructions'))return {documents:{maxPerRun:12,pumpLimitField:'maxDocuments'},audit:{step:'/api/research/audit-step'}};
+  if(path.endsWith('execution-plan'))return {recommendedBudgetSeconds:2700,maxCalls:180,counts:{ready:30}};
+  if(path.endsWith('cloud-pump')){pumps++;return {productiveSteps:0,waitingSteps:12,documentsProcessed:0};}
+  if(path.endsWith('audit-step')){audits++;return {pass:2,scanned:100,enqueued:0,resolved:0,passComplete:false};}
+  if(path.endsWith('audit'))return {cursor:{pass:2,scanned:100,complete:false}};
+  return {};
+ },onControl:name=>name==='claim'?{...claim('scan-only-run'),aiPolicy:{enabled:false}}:{checkpointed:true}});
+ const worker=new ResidentWorker({...config,freeOnly:true},{site:raw,ledger,log:()=>{}});
+ try{
+  assert.equal((await worker.cycle()).status,'waiting');
+  assert.equal(pumps,1);assert.equal(audits,1);
+  assert.equal(worker.state.rounds,1);assert.equal(worker.state.productiveRounds,0);
+  assert.deepEqual(worker.state.deterministic,[{stage:'audit',status:'observed',verified:true,productive:false}]);
+  assert.equal(worker.state.waitReason,'no-verified-progress');
+  assert.equal(raw.controls.at(-1).name,'complete');
+  assert.ok(raw.requests.at(-1).path.endsWith('continuation'));
+ }finally{ledger.close();}
+});
+
+test('reassessment can stop a productive round when the saved plan pauses, without resetting budget or continuing writes',async()=>{
+ let now=0,pumps=0,plans=0;const ledger=new Ledger(':memory:');
+ const raw=fakeSite({onRequest:path=>{
+  if(path.endsWith('worker-instructions'))return {documents:{maxPerRun:12,pumpLimitField:'maxDocuments'}};
+  if(path.endsWith('execution-plan'))return ++plans===1?{recommendedBudgetSeconds:2700,maxCalls:180,counts:{ready:30}}:{status:'paused',counts:{ready:0}};
+  if(path.endsWith('cloud-pump')){pumps++;now+=160000;return {productiveSteps:1};}
+  return {};
+ },onControl:name=>name==='claim'?{...claim('paused-run-id'),aiPolicy:{enabled:false}}:{checkpointed:true}});
+ const worker=new ResidentWorker({...config,freeOnly:true},{site:raw,ledger,clock:()=>now,log:()=>{}});
+ try{
+  const result=await worker.cycle();assert.equal(result.code,'WORKER_POLICY_CHANGED');assert.equal(pumps,2);
+  assert.equal(plans,2);assert.equal(worker.budget.startedAt,0);assert.equal(worker.budget.maxCalls,180);
+ }finally{ledger.close();}
+});
+
+test('pump rounds preserve the combined document allowance and pass zero after the run cap is consumed',async()=>{
+ const ledger=new Ledger(':memory:');let pumps=0;const remaining=[];
+ const raw=fakeSite({onRequest:(path,body)=>{
+  if(path.endsWith('worker-instructions'))return {documents:{maxPerRun:12,pumpLimitField:'maxDocuments'}};
+  if(path.endsWith('execution-plan'))return {recommendedBudgetSeconds:2700,maxCalls:180,counts:{ready:10}};
+  if(path.endsWith('cloud-pump')){remaining.push(body.maxDocuments);return {productiveSteps:++pumps<3?1:0,documentsProcessed:pumps<=2?6:0};}
+  return {};
+ },onControl:name=>name==='claim'?{...claim('document-cap-run'),aiPolicy:{enabled:false}}:{checkpointed:true}});
+ const worker=new ResidentWorker({...config,freeOnly:true},{site:raw,ledger,log:()=>{}});
+ try{assert.equal((await worker.cycle()).status,'waiting');assert.deepEqual(remaining,[12,6,0]);assert.equal(worker.budget.documents,12);}
+ finally{ledger.close();}
+});
+
+test('AI original fetches share the pump document cap and cannot reset it with a new tools instance',async()=>{
+ const budget=new RuntimeBudget();budget.pumpDocumentLimitSupported=true;budget.recordPump({documentsProcessed:12});
+ const {ResearchTools}=await import('../tools.mjs');let fetched=0;
+ const site={origin:config.origin,queuedOriginals:new Map([['new-doc',{url:'https://issuer.example/annual'}]])};
+ for(let i=0;i<2;i++){
+  const tools=new ResearchTools(site,claim('doc-run'),{runtime:budget,originalFetch:async()=>{fetched++;return {status:'read',body:'readable original'};}});
+  const result=await tools.call('fetch_original',{documentId:'new-doc',url:'https://issuer.example/annual'});
+  assert.equal(result.error,'TOOL_DOCUMENT_LIMIT');
+ }
+ assert.equal(fetched,0);assert.equal(budget.documents,12);
+});
+
+test('a longer productive free loop never starts another AI run or resets its per-run turn allowance',async()=>{
+ const ledger=new Ledger(':memory:');let pumps=0,posts=0;
+ const raw=fakeSite({onRequest:path=>{
+  if(path.endsWith('worker-instructions'))return {documents:{maxPerRun:12,pumpLimitField:'maxDocuments'}};
+  if(path.endsWith('execution-plan'))return {recommendedBudgetSeconds:2700,maxCalls:180,counts:{ready:10}};
+  if(path.endsWith('cloud-pump'))return {productiveSteps:++pumps<3?1:0,documentsProcessed:0};
+  return {};
+ },onControl:name=>name==='claim'?claim('one-ai-run'):{checkpointed:true}});
+ const worker=new ResidentWorker(config,{site:raw,ledger,log:()=>{},fetchImpl:async()=>{posts++;return Response.json(response('resp_one_run'));}});
+ try{assert.equal((await worker.cycle()).status,'waiting');assert.equal(pumps,3);assert.equal(posts,1);}
+ finally{ledger.close();}
+});
+
+test('collection progress is independently read and a mismatched pulse stops further rounds',async()=>{
+ const ledger=new Ledger(':memory:');let pumps=0;
+ const raw=fakeSite({onRequest:path=>{
+  if(path.endsWith('worker-instructions'))return {documents:{maxPerRun:12,pumpLimitField:'maxDocuments'}};
+  if(path.endsWith('execution-plan'))return {recommendedBudgetSeconds:2700,maxCalls:180,counts:{ready:10}};
+  if(path.endsWith('cloud-pump')){pumps++;return {checkedAt:'2026-10-29T00:00:00Z',productiveSteps:1,documentsProcessed:1};}
+  if(path.endsWith('cloud-status'))return {pulse:{checkedAt:'a-different-request',productiveSteps:1}};
+  return {};
+ },onControl:name=>name==='claim'?{...claim('pulse-run'),aiPolicy:{enabled:false}}:{checkpointed:true}});
+ const worker=new ResidentWorker({...config,freeOnly:true},{site:raw,ledger,log:()=>{}});
+ try{const out=await worker.cycle();assert.equal(out.code,'DETERMINISTIC_READBACK_MISMATCH');assert.equal(pumps,1);assert.equal(worker.budget.documents,1);assert.equal(raw.controls.at(-1).name,'complete');}
+ finally{ledger.close();}
+});

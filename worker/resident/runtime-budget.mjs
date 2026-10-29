@@ -19,6 +19,10 @@ export class RuntimeBudget {
     this.calls = 0;
     this.signal = signal;
     this.configured = false;
+    this.documentLimit = 12;
+    this.documents = 0;
+    this.documentIds = new Set();
+    this.pumpDocumentLimitSupported = false;
   }
   configure(plan) {
     if (this.configured) return;
@@ -29,6 +33,19 @@ export class RuntimeBudget {
     }
   }
   get remainingMs() { return this.startedAt + this.seconds * 1000 - this.clock(); }
+  get remainingDocuments() { return Math.max(0, this.documentLimit - this.documents); }
+  reserveDocument(id) {
+    if (this.documentIds.has(id)) return;
+    if (!this.remainingDocuments) throw new Error('TOOL_DOCUMENT_LIMIT');
+    this.documentIds.add(id); this.documents++;
+  }
+  recordPump(result) {
+    const outcomes=(result?.outcomes||[]).filter(o=>o.lane==='documents'||o.stage==='company-document');
+    const count=Number.isInteger(result?.documentsProcessed)?result.documentsProcessed:outcomes.length;
+    if(count<0||count>this.remainingDocuments)throw new Error('PUMP_DOCUMENT_LIMIT_MISMATCH');
+    this.documents+=count;
+    for(const o of outcomes)if(o.documentId)this.documentIds.add(o.documentId);
+  }
   check({write = false, final = false, timeoutMs = 30000} = {}) {
     if (!final && this.signal?.aborted) throw yieldError('WORKER_STOPPING');
     // Four requests remain available for checkpoint and independent final reads.
@@ -46,7 +63,7 @@ export class RuntimeBudget {
   }
   snapshot() {
     return {budgetSeconds: this.seconds, maxCalls: this.maxCalls, calls: this.calls,
-      remainingSeconds: Math.max(0, Math.floor(this.remainingMs / 1000))};
+      remainingSeconds: Math.max(0, Math.floor(this.remainingMs / 1000)),documents:this.documents,documentLimit:this.documentLimit};
   }
 }
 
