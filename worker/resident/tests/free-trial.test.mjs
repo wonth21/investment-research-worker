@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {freeTrialConfig,FreeTrialSiteClient,UnpaidProgressLedger,startFreeTrial} from '../free-trial.mjs';
 import {READ_PATHS,WRITE_PATHS} from '../config.mjs';
 const env={SITE_URL:'https://site.test',SITE_SERVICE_BEARER:'private-site-value',
+ SITE_ACCESS_OBTAINED_AT:new Date().toISOString(),
  OPENAI_API_KEY:'paid-key-must-never-be-used',WORKER_STATE_PATH:'/var/data/paid.sqlite',PORT:'10000'};
 const allowedSteps=new Set(['/api/research/report-step','/api/research/audit-step','/api/research/event-step','/api/research/learning-prices','/api/research/quant-forward']);
 
@@ -36,6 +37,29 @@ test('free pump accepts the validated remaining document allowance without permi
  await site.request('/api/lab/cloud-pump',{maxSteps:12,maxDocuments:0});
  await site.request('/api/lab/cloud-pump',{maxSteps:12,maxDocuments:12});
  assert.deepEqual(calls.map(c=>c[1].maxDocuments),[0,12]);
+});
+
+test('trusted access time never resets across cycles, restarts, backward clocks or cleanup and enforces both deadlines',()=>{
+ const origin=Date.parse('2026-10-29T12:00:00.000Z');let now=origin;const clock=()=>now,calls=[];
+ const config=freeTrialConfig({...env,SITE_ACCESS_OBTAINED_AT:new Date(origin).toISOString()},{clock});
+ const raw={queuedOriginals:new Map(),request(...args){calls.push(args);},control(...args){calls.push(args);}};
+ const site=new FreeTrialSiteClient(config,raw,{clock});
+ now=origin+509999;site.control('claim',{});site.request('/api/lab/cloud-pump',{maxSteps:12});
+ now=origin+510000;
+ for(const call of [()=>site.control('claim',{}),()=>site.control('heartbeat',{}),()=>site.request('/api/lab/cloud-pump',{maxSteps:12}),()=>site.request('/api/lab/worker-instructions'),()=>site.request('/api/lab/worker-instructions',undefined,{final:true})])assert.throws(call,/SITE_ACCESS_REQUIRED/);
+ const restarted=new FreeTrialSiteClient(config,raw,{clock});assert.throws(()=>restarted.control('claim',{}),/SITE_ACCESS_REQUIRED/);
+ now=origin;assert.throws(()=>site.control('claim',{}),/SITE_ACCESS_REQUIRED/);
+ now=origin+599999;site.control('complete',{runId:'existing'},{final:true});site.request('/api/research/continuation',undefined,{final:true});
+ assert.equal(calls.length,4);assert.ok(calls.every(args=>args[2].signal instanceof AbortSignal));
+ now=origin+600000;assert.throws(()=>site.control('complete',{}, {final:true}),/SITE_ACCESS_REQUIRED/);assert.throws(()=>site.request('/api/research/continuation',undefined,{final:true}),/SITE_ACCESS_REQUIRED/);assert.equal(calls.length,4);
+ for(const value of [undefined,'invalid','2026-02-31T00:00:00.000Z',new Date(now+1).toISOString()])assert.throws(()=>freeTrialConfig({...env,SITE_ACCESS_OBTAINED_AT:value},{clock}),/TRIAL_ACCESS_TIME_REQUIRED/);
+});
+
+test('missing or invalid trusted timestamp leaves a configured free server dormant without treating startup as fresh access',async()=>{
+ for(const timestamp of [undefined,'invalid',new Date(Date.now()+60000).toISOString()]){
+  let factories=0;const runtime=await startFreeTrial({env:{...env,SITE_ACCESS_OBTAINED_AT:timestamp},port:0,clientFactory(){factories++;throw new Error('must not connect');}});
+  try{await runtime.completion;const status=await(await fetch('http://127.0.0.1:'+runtime.address.port+'/health')).json();assert.equal(status.phase,'awaiting-connection');assert.equal(status.accessRefresh.automatic,false);assert.equal(factories,0);}finally{await runtime.stop();}
+ }
 });
 
 test('actual free worker repeats bounded cycles while awake, verifies report storage, and health never starts a cycle',async()=>{

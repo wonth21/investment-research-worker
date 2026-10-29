@@ -23,5 +23,7 @@ services:
         value: https://investment-research-lab-chanhee.foggyolive2048.chatgpt.site
       - key: SITE_SERVICE_BEARER
         sync: false
+      - key: SITE_ACCESS_OBTAINED_AT
+        sync: false
       - key: WORKER_IDLE_SECONDS
         value: "60"

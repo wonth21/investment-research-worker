@@ -84,6 +84,15 @@ analyst writes, and uses only transient progress metadata with no paid-request
 ledger. No self-ping or keepalive is provided. Its public status has no private
 research or Site credentials; health requests never launch research work.
 
+The free preview requires `SITE_ACCESS_OBTAINED_AT`, the exact UTC ISO timestamp
+when a trusted launcher obtained official same-Site access with `get_site`
+(`YYYY-MM-DDTHH:mm:ss.sssZ`). Missing, invalid or future timestamps leave it
+dormant. New work and claims stop after 510 seconds; only bounded final completion
+and saved-result reads may continue until 600 seconds, when all Site access stops.
+Process start, cycles and restarts never renew this timestamp. The trusted
+launcher must obtain fresh access and replace both runtime values. This does not
+implement automatic access renewal or guarantee continuous execution.
+
 Pause is checked by every server-side write guard. Heartbeats maintain the lease
 (at most 45 seconds between operations); each new claim refreshes resident policy,
 and every AI reservation checks the current server policy and remaining cost.
